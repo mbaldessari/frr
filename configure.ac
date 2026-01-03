@@ -807,6 +807,8 @@ AC_ARG_ENABLE([bgp-vnc],
   AS_HELP_STRING([--disable-bgp-vnc],[turn off BGP VNC support]))
 AC_ARG_ENABLE([bgp-bmp],
   AS_HELP_STRING([--disable-bgp-bmp],[turn off BGP BMP support]))
+AC_ARG_ENABLE([tcp-ao],
+  AS_HELP_STRING([--disable-tcp-ao],[disable TCP-AO authentication support (RFC 5925, Linux only)]))
 AC_ARG_ENABLE([snmp],
   AS_HELP_STRING([--enable-snmp], [enable SNMP support for agentx]))
 AC_ARG_ENABLE([config_rollbacks],
@@ -1786,6 +1788,26 @@ if test "$ac_cv_have_decl_TCP_MD5SIG" = "no"; then
        AC_CHECK_DECLS([TCP_MD5SIG], [], [], MD5_INCLUDES)])
 fi
 
+dnl ------------------------
+dnl TCP_AO_ADD_KEY socket option (RFC 5925)
+dnl ------------------------
+if test "$enable_tcp_ao" != "no"; then
+  AC_CHECK_HEADER([linux/tcp.h],
+     [m4_define([TCP_AO_INCLUDES],
+        FRR_INCLUDES
+        [#include <linux/tcp.h>
+      ])
+      AC_CHECK_DECLS([TCP_AO_ADD_KEY], [], [], TCP_AO_INCLUDES)],
+     [],
+     FRR_INCLUDES)
+
+  dnl Define HAVE_TCP_AO if TCP_AO_ADD_KEY is available
+  AS_IF([test "$ac_cv_have_decl_TCP_AO_ADD_KEY" = "yes"],
+    [AC_DEFINE([HAVE_TCP_AO], [1], [Enable TCP-AO authentication support (RFC 5925)])],
+    [AC_MSG_WARN([TCP-AO support requested but TCP_AO_ADD_KEY not found in headers])]
+  )
+fi
+
 LIBS_save="$LIBS"
 AC_CHECK_LIB([crypt], [crypt], [], [
   AC_CHECK_LIB([crypto], [DES_crypt])
@@ -2274,6 +2296,22 @@ case "$host_os" in
   *)
     AC_MSG_RESULT([no])
     enable_vrrpd="no"
+    ;;
+esac
+fi
+
+dnl -------------------------------------
+dnl TCP-AO is only supported on Linux (requires kernel 6.7+)
+dnl -------------------------------------
+if test "$enable_tcp_ao" != "no"; then
+AC_MSG_CHECKING([for TCP-AO OS support])
+case "$host_os" in
+  linux*)
+    AC_MSG_RESULT([yes])
+    ;;
+  *)
+    AC_MSG_RESULT([no])
+    enable_tcp_ao="no"
     ;;
 esac
 fi
