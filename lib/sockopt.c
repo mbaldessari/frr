@@ -656,6 +656,291 @@ int sockopt_tcp_signature(int sock, union sockunion *su, const char *password)
 	return sockopt_tcp_signature_ext(sock, su, 0, password);
 }
 
+/*
+ * TCP-AO (RFC 5925) support
+ */
+
+/* Algorithm name mapping table - kernel names */
+static const char *tcp_ao_alg_names[] = {
+	[TCP_AO_ALG_NONE] = NULL,
+	[TCP_AO_ALG_HMAC_MD5] = "hmac(md5)",
+	[TCP_AO_ALG_HMAC_SHA1] = "hmac(sha1)",
+	[TCP_AO_ALG_HMAC_SHA224] = "hmac(sha224)",
+	[TCP_AO_ALG_HMAC_SHA256] = "hmac(sha256)",
+	[TCP_AO_ALG_HMAC_SHA384] = "hmac(sha384)",
+	[TCP_AO_ALG_HMAC_SHA512] = "hmac(sha512)",
+	[TCP_AO_ALG_CMAC_AES128] = "cmac(aes)",
+};
+
+/* CLI name mapping table */
+static const struct {
+	const char *name;
+	enum tcp_ao_algorithm alg;
+} tcp_ao_alg_str_map[] = {
+	{"hmac-md5", TCP_AO_ALG_HMAC_MD5},
+	{"hmac-sha1", TCP_AO_ALG_HMAC_SHA1},
+	{"hmac-sha224", TCP_AO_ALG_HMAC_SHA224},
+	{"hmac-sha256", TCP_AO_ALG_HMAC_SHA256},
+	{"hmac-sha384", TCP_AO_ALG_HMAC_SHA384},
+	{"hmac-sha512", TCP_AO_ALG_HMAC_SHA512},
+	{"cmac-aes128", TCP_AO_ALG_CMAC_AES128},
+	{NULL, TCP_AO_ALG_NONE},
+};
+
+const char *tcp_ao_alg_name(enum tcp_ao_algorithm alg)
+{
+	if (alg >= TCP_AO_ALG_MAX)
+		return NULL;
+	return tcp_ao_alg_names[alg];
+}
+
+const char *tcp_ao_alg_to_str(enum tcp_ao_algorithm alg)
+{
+	for (int i = 0; tcp_ao_alg_str_map[i].name != NULL; i++) {
+		if (tcp_ao_alg_str_map[i].alg == alg)
+			return tcp_ao_alg_str_map[i].name;
+	}
+	return NULL;
+}
+
+enum tcp_ao_algorithm tcp_ao_alg_from_str(const char *str)
+{
+	for (int i = 0; tcp_ao_alg_str_map[i].name != NULL; i++) {
+		if (strcasecmp(str, tcp_ao_alg_str_map[i].name) == 0)
+			return tcp_ao_alg_str_map[i].alg;
+	}
+	return TCP_AO_ALG_NONE;
+}
+
+int sockopt_tcp_ao_add_key(int sock, union sockunion *su, uint16_t prefixlen,
+			   uint8_t send_id, uint8_t recv_id, const uint8_t *key,
+			   uint8_t keylen, enum tcp_ao_algorithm alg,
+			   bool set_current, bool set_rnext)
+{
+#if !HAVE_DECL_TCP_AO_ADD_KEY
+	return -2;
+#else
+	struct tcp_ao_add ao;
+	const char *alg_name;
+	union sockunion *su2, *susock;
+	int ret;
+
+	/* Validate algorithm */
+	alg_name = tcp_ao_alg_name(alg);
+	if (!alg_name) {
+		errno = EINVAL;
+		flog_err(EC_LIB_SOCKET,
+			 "sockopt_tcp_ao_add_key: invalid algorithm %d", alg);
+		return -1;
+	}
+
+	/* Validate key length */
+	if (keylen > TCP_AO_MAXKEYLEN) {
+		errno = EINVAL;
+		flog_err(EC_LIB_SOCKET,
+			 "sockopt_tcp_ao_add_key: key too long (%u > %u)",
+			 keylen, TCP_AO_MAXKEYLEN);
+		return -1;
+	}
+
+	/* Get socket address family */
+	susock = sockunion_getsockname(sock);
+	if (!susock)
+		return -1;
+
+	if (susock->sa.sa_family == su->sa.sa_family)
+		su2 = su;
+	else {
+		/* Address family mismatch - use socket's family */
+		su2 = susock;
+		if (su2->sa.sa_family == AF_INET) {
+			sockunion_free(susock);
+			return 0;
+		}
+		/* Map IPv4 address to IPv6 */
+		if (su->sa.sa_family == AF_INET) {
+			memset(&su2->sin6.sin6_addr, 0,
+			       sizeof(su2->sin6.sin6_addr));
+			su2->sin6.sin6_addr.s6_addr32[2] = htonl(0xffff);
+			memcpy(&su2->sin6.sin6_addr.s6_addr32[3],
+			       &su->sin.sin_addr, 4);
+		}
+	}
+
+	memset(&ao, 0, sizeof(ao));
+
+	/* Fill in address */
+	if (su2->sa.sa_family == AF_INET) {
+		struct sockaddr_in *sin =
+			(struct sockaddr_in *)&ao.addr;
+		sin->sin_family = AF_INET;
+		sin->sin_addr = su2->sin.sin_addr;
+		if (prefixlen == 0)
+			prefixlen = IPV4_MAX_BITLEN;
+	} else {
+		struct sockaddr_in6 *sin6 =
+			(struct sockaddr_in6 *)&ao.addr;
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_addr = su2->sin6.sin6_addr;
+		if (prefixlen == 0)
+			prefixlen = IPV6_MAX_BITLEN;
+	}
+
+	ao.prefix = prefixlen;
+	ao.sndid = send_id;
+	ao.rcvid = recv_id;
+	ao.set_current = set_current ? 1 : 0;
+	ao.set_rnext = set_rnext ? 1 : 0;
+
+	strlcpy(ao.alg_name, alg_name, sizeof(ao.alg_name));
+	ao.keylen = keylen;
+	memcpy(ao.key, key, keylen);
+
+	sockunion_free(susock);
+
+	ret = setsockopt(sock, IPPROTO_TCP, TCP_AO_ADD_KEY, &ao, sizeof(ao));
+	if (ret < 0) {
+		if (errno == ENOPROTOOPT) {
+			flog_warn(EC_LIB_SOCKET,
+				  "sockopt_tcp_ao_add_key: kernel does not support TCP-AO");
+			return -2;
+		}
+		/*
+		 * If key already exists (EEXIST), delete the old key and retry.
+		 * This can happen when reconfiguring a key or when previous
+		 * key removal failed (e.g., connection was busy).
+		 */
+		if (errno == EEXIST) {
+			zlog_debug("sockopt_tcp_ao_add_key: key exists, deleting and retrying");
+			/* Try to delete the existing key */
+			int del_ret = sockopt_tcp_ao_del_key(sock, su, prefixlen,
+							     send_id, recv_id);
+			if (del_ret == 0 || del_ret == -1) {
+				/* Key deleted or didn't exist, retry add */
+				ret = setsockopt(sock, IPPROTO_TCP, TCP_AO_ADD_KEY,
+						 &ao, sizeof(ao));
+				if (ret == 0)
+					return 0;
+			}
+			/* If we still fail, fall through to error handling */
+		}
+		flog_err_sys(EC_LIB_SYSTEM_CALL,
+			     "sockopt_tcp_ao_add_key: setsockopt(%d): %s", sock,
+			     safe_strerror(errno));
+		return -1;
+	}
+	return 0;
+#endif
+}
+
+int sockopt_tcp_ao_del_key(int sock, union sockunion *su, uint16_t prefixlen,
+			   uint8_t send_id, uint8_t recv_id)
+{
+#if !HAVE_DECL_TCP_AO_ADD_KEY
+	return -2;
+#else
+	struct tcp_ao_del ao;
+	union sockunion *su2, *susock;
+	int ret;
+
+	/* Get socket address family */
+	susock = sockunion_getsockname(sock);
+	if (!susock)
+		return -1;
+
+	if (susock->sa.sa_family == su->sa.sa_family)
+		su2 = su;
+	else {
+		su2 = susock;
+		if (su2->sa.sa_family == AF_INET) {
+			sockunion_free(susock);
+			return 0;
+		}
+		if (su->sa.sa_family == AF_INET) {
+			memset(&su2->sin6.sin6_addr, 0,
+			       sizeof(su2->sin6.sin6_addr));
+			su2->sin6.sin6_addr.s6_addr32[2] = htonl(0xffff);
+			memcpy(&su2->sin6.sin6_addr.s6_addr32[3],
+			       &su->sin.sin_addr, 4);
+		}
+	}
+
+	memset(&ao, 0, sizeof(ao));
+
+	/* Fill in address */
+	if (su2->sa.sa_family == AF_INET) {
+		struct sockaddr_in *sin =
+			(struct sockaddr_in *)&ao.addr;
+		sin->sin_family = AF_INET;
+		sin->sin_addr = su2->sin.sin_addr;
+		if (prefixlen == 0)
+			prefixlen = IPV4_MAX_BITLEN;
+	} else {
+		struct sockaddr_in6 *sin6 =
+			(struct sockaddr_in6 *)&ao.addr;
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_addr = su2->sin6.sin6_addr;
+		if (prefixlen == 0)
+			prefixlen = IPV6_MAX_BITLEN;
+	}
+
+	ao.prefix = prefixlen;
+	ao.sndid = send_id;
+	ao.rcvid = recv_id;
+
+	sockunion_free(susock);
+
+	ret = setsockopt(sock, IPPROTO_TCP, TCP_AO_DEL_KEY, &ao, sizeof(ao));
+	if (ret < 0) {
+		if (errno == ENOPROTOOPT) {
+			flog_warn(EC_LIB_SOCKET,
+				  "sockopt_tcp_ao_del_key: kernel does not support TCP-AO");
+			return -2;
+		}
+		/* ENOENT means key doesn't exist - treat as success */
+		if (errno == ENOENT)
+			return 0;
+		flog_err_sys(EC_LIB_SYSTEM_CALL,
+			     "sockopt_tcp_ao_del_key: setsockopt(%d): %s", sock,
+			     safe_strerror(errno));
+		return -1;
+	}
+	return 0;
+#endif
+}
+
+/* Set TCP-AO requirement flag on socket */
+int sockopt_tcp_ao_set_required(int sock, bool required)
+{
+#if !HAVE_DECL_TCP_AO_ADD_KEY
+	return -2;
+#else
+	struct tcp_ao_info_opt info;
+	int ret;
+
+	memset(&info, 0, sizeof(info));
+	info.ao_required = required ? 1 : 0;
+	info.set_current = 0;
+	info.set_rnext = 0;
+	info.set_counters = 0;
+	info.accept_icmps = 1;
+
+	ret = setsockopt(sock, IPPROTO_TCP, TCP_AO_INFO, &info, sizeof(info));
+	if (ret < 0) {
+		if (errno == ENOENT || errno == ENOSYS || errno == EOPNOTSUPP) {
+			flog_warn(EC_LIB_SOCKET,
+				  "sockopt_tcp_ao_set_required: kernel does not support TCP-AO");
+			return -2;
+		}
+		flog_err_sys(EC_LIB_SYSTEM_CALL,
+			     "sockopt_tcp_ao_set_required: setsockopt(%d): %s", sock,
+			     safe_strerror(errno));
+		return -1;
+	}
+	return 0;
+#endif
+}
+
 /* set TCP mss value to socket */
 int sockopt_tcp_mss_set(int sock, int tcp_maxseg)
 {

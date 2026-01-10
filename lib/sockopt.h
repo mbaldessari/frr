@@ -129,6 +129,110 @@ extern int sockopt_tcp_signature_ext(int sock, union sockunion *su,
 				     uint16_t prefixlen, const char *password);
 
 /*
+ * TCP Authentication Option (RFC 5925) functions.
+ * These provide TCP-AO key management for socket authentication.
+ */
+#include "tcp_ao.h"
+
+/*
+ * Get kernel algorithm name string for a TCP-AO algorithm.
+ *
+ * alg
+ *    Algorithm enum value
+ *
+ * Returns: Kernel algorithm name string (e.g., "hmac(sha256)"),
+ *          or NULL if algorithm is invalid/unsupported.
+ */
+extern const char *tcp_ao_alg_name(enum tcp_ao_algorithm alg);
+
+/*
+ * Get CLI-friendly algorithm name string for a TCP-AO algorithm.
+ *
+ * alg
+ *    Algorithm enum value
+ *
+ * Returns: CLI algorithm name string (e.g., "hmac-sha256"),
+ *          or NULL if algorithm is invalid/unsupported.
+ */
+extern const char *tcp_ao_alg_to_str(enum tcp_ao_algorithm alg);
+
+/*
+ * Parse algorithm name string to TCP-AO algorithm enum.
+ *
+ * str
+ *    Algorithm name string (e.g., "hmac-sha256")
+ *
+ * Returns: Algorithm enum value, or TCP_AO_ALG_NONE if not recognized.
+ */
+extern enum tcp_ao_algorithm tcp_ao_alg_from_str(const char *str);
+
+/*
+ * Add a TCP-AO key to a socket.
+ *
+ * sock
+ *    Socket to add key to.
+ *
+ * su
+ *    Sockunion specifying peer address.
+ *
+ * prefixlen
+ *    Prefix length for the peer address (use max for single address).
+ *
+ * send_id
+ *    Key ID used when sending (0-255).
+ *
+ * recv_id
+ *    Key ID used when receiving (0-255).
+ *
+ * key
+ *    Shared secret key data.
+ *
+ * keylen
+ *    Length of key in bytes (max TCP_AO_MAXKEYLEN).
+ *
+ * alg
+ *    Cryptographic algorithm for this key.
+ *
+ * set_current
+ *    Set this key as the current send key.
+ *
+ * set_rnext
+ *    Set this key as the preferred receive key (rnext).
+ *
+ * Returns: 0 on success, -1 on error (errno set), -2 if not supported.
+ */
+extern int sockopt_tcp_ao_add_key(int sock, union sockunion *su,
+				  uint16_t prefixlen, uint8_t send_id,
+				  uint8_t recv_id, const uint8_t *key,
+				  uint8_t keylen, enum tcp_ao_algorithm alg,
+				  bool set_current, bool set_rnext);
+
+/*
+ * Delete a TCP-AO key from a socket.
+ *
+ * sock
+ *    Socket to delete key from.
+ *
+ * su
+ *    Sockunion specifying peer address.
+ *
+ * prefixlen
+ *    Prefix length for the peer address.
+ *
+ * send_id
+ *    Send key ID of the key to delete.
+ *
+ * recv_id
+ *    Receive key ID of the key to delete.
+ *
+ * Returns: 0 on success, -1 on error (errno set), -2 if not supported.
+ */
+extern int sockopt_tcp_ao_del_key(int sock, union sockunion *su,
+				  uint16_t prefixlen, uint8_t send_id,
+				  uint8_t recv_id);
+extern int sockopt_tcp_ao_set_required(int sock, bool required);
+
+/*
  * set TCP max segment size. This option allows user to configure
  * max segment size for TCP session
  *
