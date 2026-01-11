@@ -576,6 +576,24 @@ static struct log_ref ferr_bgp_err[] = {
 		.suggestion = "Check that BGP-LS peer is sending valid packets per RFC 9552. May indicate interoperability issue or malformed data.",
 	},
 	{
+		.code = EC_BGP_TCP_AO_UNSUPPORTED,
+		.title = "BGP TCP-AO is not supported",
+		.description = "BGP TCP Authentication Option (RFC 5925) support is not present on this FRR instance or platform",
+		.suggestion = "Recompile FRR with TCP-AO support (do not use --disable-tcp-ao). TCP-AO is supported on Linux with kernel 6.7 or later.",
+	},
+	{
+		.code = EC_BGP_TCP_AO_ERROR,
+		.title = "BGP TCP-AO operation failed",
+		.description = "A TCP Authentication Option (RFC 5925) operation failed (add key, delete key, or socket option)",
+		.suggestion = "Check that the kernel supports TCP-AO (Linux 6.7+), key length is 1-80 bytes, and the peer address matches. See log message for errno details.",
+	},
+	{
+		.code = EC_BGP_TCP_AO_REQUIRED_FAIL,
+		.title = "BGP TCP-AO required flag could not be set",
+		.description = "TCP-AO keys were applied to the socket but setting the TCP_AO_REQUIRED option failed",
+		.suggestion = "The connection may accept unauthenticated segments. Check kernel TCP-AO support (Linux 6.7+) and consider restarting the BGP session.",
+	},
+	{
 		.code = END_FERR,
 	}
 };
