@@ -260,24 +260,26 @@ static void cpu_record_print_one(struct vty *vty, uint8_t filter,
 {
 	struct cpu_event_history copy;
 
-	copy.total_active =
-		atomic_load_explicit(&a->total_active, memory_order_seq_cst);
-	copy.total_calls =
-		atomic_load_explicit(&a->total_calls, memory_order_seq_cst);
-	copy.total_cpu_warn =
-		atomic_load_explicit(&a->total_cpu_warn, memory_order_seq_cst);
-	copy.total_wall_warn =
-		atomic_load_explicit(&a->total_wall_warn, memory_order_seq_cst);
-	copy.total_starv_warn = atomic_load_explicit(&a->total_starv_warn,
-						     memory_order_seq_cst);
-	copy.cpu.total =
-		atomic_load_explicit(&a->cpu.total, memory_order_seq_cst);
-	copy.cpu.max = atomic_load_explicit(&a->cpu.max, memory_order_seq_cst);
-	copy.real.total =
-		atomic_load_explicit(&a->real.total, memory_order_seq_cst);
-	copy.real.max =
-		atomic_load_explicit(&a->real.max, memory_order_seq_cst);
-	copy.types = atomic_load_explicit(&a->types, memory_order_seq_cst);
+	atomic_init(&copy.total_active,
+		    atomic_load_explicit(&a->total_active, memory_order_seq_cst));
+	atomic_init(&copy.total_calls,
+		    atomic_load_explicit(&a->total_calls, memory_order_seq_cst));
+	atomic_init(&copy.total_cpu_warn,
+		    atomic_load_explicit(&a->total_cpu_warn, memory_order_seq_cst));
+	atomic_init(&copy.total_wall_warn,
+		    atomic_load_explicit(&a->total_wall_warn, memory_order_seq_cst));
+	atomic_init(&copy.total_starv_warn,
+		    atomic_load_explicit(&a->total_starv_warn, memory_order_seq_cst));
+	atomic_init(&copy.cpu.total,
+		    atomic_load_explicit(&a->cpu.total, memory_order_seq_cst));
+	atomic_init(&copy.cpu.max,
+		    atomic_load_explicit(&a->cpu.max, memory_order_seq_cst));
+	atomic_init(&copy.real.total,
+		    atomic_load_explicit(&a->real.total, memory_order_seq_cst));
+	atomic_init(&copy.real.max,
+		    atomic_load_explicit(&a->real.max, memory_order_seq_cst));
+	atomic_init(&copy.types,
+		    atomic_load_explicit(&a->types, memory_order_seq_cst));
 	copy.funcname = a->funcname;
 
 	if (!(copy.types & filter))
