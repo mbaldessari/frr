@@ -307,7 +307,6 @@ struct rip_info *rip_ecmp_delete(struct rip *rip, struct rip_info *rinfo)
 			/* The ADD message implies the update. */
 			rip_zebra_ipv4_add(rip, rp);
 		rip_info_free(rinfo);
-		rinfo = NULL;
 	} else {
 		assert(rinfo == rip_info_list_first(list));
 
