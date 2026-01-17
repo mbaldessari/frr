@@ -48,6 +48,7 @@ struct bgp_bp_install_node {
 #include "bgp_damp.h"
 
 #include "lib/bfd.h"
+#include "lib/tcp_ao.h"
 
 DECLARE_HOOK(bgp_hook_config_write_vrf, (struct vty *vty, struct vrf *vrf),
 	     (vty, vrf));
@@ -1545,6 +1546,21 @@ extern struct peer_connection *bgp_peer_connection_new(struct peer *peer, const 
 extern void bgp_peer_connection_free(struct peer_connection **connection);
 extern void bgp_peer_connection_buffers_free(struct peer_connection *connection);
 
+/*
+ * TCP-AO (RFC 5925) key structure for BGP peer authentication.
+ * Multiple keys can be configured per peer for key rollover.
+ */
+struct peer_tcp_ao_key {
+	struct peer_tcp_ao_key *next;	/* Next key in list */
+	uint8_t send_id;		/* Key ID for sending (KeyID in TCP-AO) */
+	uint8_t recv_id;		/* Key ID for receiving */
+	enum tcp_ao_algorithm algorithm; /* Cryptographic algorithm */
+	char *secret;			/* Shared secret (allocated) */
+	uint8_t secret_len;		/* Length of secret */
+	bool deprecated;		/* Key is being phased out */
+	bool preferred;			/* Preferred for new connections */
+};
+
 /* BGP neighbor structure. */
 struct peer {
 	/* BGP structure.  */
@@ -1833,6 +1849,7 @@ struct peer {
 #define PEER_FLAG_RPKI_STRICT	     (1ULL << 46) /* RPKI strict mode */
 #define PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW (1ULL << 47)
 #define PEER_FLAG_REMOTE_AS		      (1ULL << 48) /* remote-as override */
+#define PEER_FLAG_TCP_AO	     (1ULL << 49) /* TCP-AO authentication */
 
 	/*
 	 *GR-Disabled mode means unset PEER_FLAG_GRACEFUL_RESTART
@@ -1916,6 +1933,9 @@ struct peer {
 
 	/* MD5 password */
 	char *password;
+
+	/* TCP-AO keys (RFC 5925) */
+	struct peer_tcp_ao_key *tcp_ao_keys;
 
 	/* default-originate route-map.  */
 	struct {
@@ -2855,6 +2875,19 @@ extern int peer_advertise_map_set(struct peer *peer, afi_t afi, safi_t safi,
 
 extern int peer_password_set(struct peer *peer, const char *password);
 extern int peer_password_unset(struct peer *peer);
+
+/* TCP-AO key management */
+extern int peer_tcp_ao_key_set(struct peer *peer, uint8_t send_id,
+			       uint8_t recv_id, const char *secret,
+			       enum tcp_ao_algorithm alg, bool deprecated,
+			       bool preferred);
+extern int peer_tcp_ao_key_unset(struct peer *peer, uint8_t send_id,
+				 uint8_t recv_id);
+extern int peer_tcp_ao_key_unset_all(struct peer *peer);
+extern void peer_tcp_ao_key_free_all(struct peer *peer);
+extern struct peer_tcp_ao_key *peer_tcp_ao_key_find(struct peer *peer,
+						    uint8_t send_id,
+						    uint8_t recv_id);
 
 extern int peer_unsuppress_map_unset(struct peer *peer, afi_t afi, safi_t safi);
 
