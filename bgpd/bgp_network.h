@@ -29,6 +29,14 @@ extern int bgp_md5_set_prefix(struct bgp *bgp, struct prefix *p,
 extern int bgp_md5_unset_prefix(struct bgp *bgp, struct prefix *p);
 extern int bgp_md5_set(struct peer_connection *connection);
 extern int bgp_md5_unset(struct peer_connection *connection);
+
+/* TCP-AO (RFC 5925) authentication functions */
+extern int bgp_tcp_ao_set(struct peer_connection *connection);
+extern int bgp_tcp_ao_unset(struct peer_connection *connection);
+extern int bgp_tcp_ao_key_unset(struct peer_connection *connection,
+				struct peer_tcp_ao_key *key);
+extern int bgp_tcp_ao_key_add(struct peer_connection *connection,
+			      struct peer_tcp_ao_key *key);
 extern int bgp_set_socket_ttl(struct peer_connection *connection);
 extern int bgp_tcp_mss_set(struct peer *peer);
 extern int bgp_update_address(struct interface *ifp, const union sockunion *dst,

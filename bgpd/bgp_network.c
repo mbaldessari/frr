@@ -231,6 +231,258 @@ int bgp_md5_unset(struct peer_connection *connection)
 	return bgp_md5_set_password(connection, NULL);
 }
 
+/*
+ * TCP-AO (RFC 5925) support functions
+ */
+
+/*
+ * Set a single TCP-AO key on a socket
+ *
+ * Parameters:
+ *   socket - the socket file descriptor
+ *   su - the peer's socket address
+ *   key - the TCP-AO key to add/remove
+ *   add - true to add the key, false to remove
+ *   is_listener - true if this is a listener socket, false for connection socket
+ *
+ * Note: set_current (derived from key->preferred) is only meaningful for
+ * connection sockets. For listener sockets, we always pass set_current=false
+ * because listener sockets don't have a "current" sending key - each accepted
+ * connection negotiates its own keys. The Linux kernel returns EINVAL if
+ * set_current=1 is used on a listener socket that already has keys.
+ */
+static int bgp_tcp_ao_set_socket(int socket, union sockunion *su,
+				 struct peer_tcp_ao_key *key, bool add,
+				 bool is_listener)
+{
+
+#if !HAVE_DECL_TCP_AO_ADD_KEY
+	flog_warn(EC_BGP_TCP_AO_UNSUPPORTED,
+		  "Unable to %s TCP-AO key on socket for peer %pSU (sock=%d): This platform does not support TCP-AO",
+		  add ? "set" : "unset", su, socket);
+	return -2;
+#else
+	int ret;
+	int en;
+	union sockunion su2;
+
+	assert(socket >= 0);
+
+	/* Ensure there is no extraneous port information */
+	memcpy(&su2, su, sizeof(union sockunion));
+	if (su2.sa.sa_family == AF_INET)
+		su2.sin.sin_port = 0;
+	else
+		su2.sin6.sin6_port = 0;
+
+	if (add) {
+		uint16_t prefixlen = su2.sa.sa_family == AF_INET
+					     ? IPV4_MAX_BITLEN
+					     : IPV6_MAX_BITLEN;
+		/*
+		 * Only set set_current for connection sockets, not listener sockets.
+		 * Listener sockets don't have a "current" key concept.
+		 */
+		bool set_current = is_listener ? false : key->preferred;
+
+		zlog_debug("TCP-AO: Adding key send_id=%u recv_id=%u to socket %d for peer %pSU (set_current=%d)",
+			  key->send_id, key->recv_id, socket, su, set_current);
+		ret = sockopt_tcp_ao_add_key(socket, &su2, prefixlen,
+					     key->send_id, key->recv_id,
+					     (const uint8_t *)key->secret,
+					     key->secret_len, key->algorithm,
+					     set_current, false);
+	} else {
+		uint16_t prefixlen = su2.sa.sa_family == AF_INET
+					     ? IPV4_MAX_BITLEN
+					     : IPV6_MAX_BITLEN;
+
+		ret = sockopt_tcp_ao_del_key(socket, &su2, prefixlen,
+					     key->send_id, key->recv_id);
+	}
+	en = errno;
+
+	if (ret < 0) {
+		flog_warn(EC_BGP_TCP_AO_ERROR,
+			  "Unable to %s TCP-AO key on socket for peer %pSU (sock=%d): %s",
+			  add ? "set" : "unset", su, socket,
+			  safe_strerror(en));
+	}
+
+	return ret;
+#endif
+}
+
+/* Helper for bgp_connect to set TCP-AO keys */
+static int bgp_tcp_ao_set_connect(int socket, union sockunion *su,
+				  struct peer_tcp_ao_key *keys)
+{
+
+#if !HAVE_DECL_TCP_AO_ADD_KEY
+	return -2;
+#else
+	int ret = 0;
+	struct peer_tcp_ao_key *key;
+
+	frr_with_privs (&bgpd_privs) {
+		for (key = keys; key; key = key->next) {
+			/* Connection socket, not listener */
+			ret = bgp_tcp_ao_set_socket(socket, su, key, true, false);
+			if (ret < 0)
+				break;
+		}
+
+		/* If we successfully added keys, enable AO requirement on the connection socket */
+		if (ret >= 0 && keys) {
+			zlog_debug("TCP-AO: Setting enforcement on connection socket %d", socket);
+			int req_ret = sockopt_tcp_ao_set_required(socket, true);
+			if (req_ret < 0 && req_ret != -2) {
+				/* Log warning but don't fail the key addition */
+				flog_warn(EC_BGP_TCP_AO_REQUIRED_FAIL,
+					  "TCP-AO keys added to connection socket but failed to set requirement flag: %s",
+					  safe_strerror(errno));
+			} else if (req_ret >= 0) {
+				zlog_debug("TCP-AO: Enforcement enabled successfully on connection socket %d", socket);
+			}
+		}
+	}
+
+	return ret;
+#endif
+}
+
+/* Set all TCP-AO keys on listen sockets for a peer */
+static int bgp_tcp_ao_set_keys(struct peer_connection *connection, bool add)
+{
+	struct listnode *node;
+	int ret = 0;
+	struct bgp_listener *listener;
+	struct peer *peer = connection->peer;
+	struct peer_tcp_ao_key *key;
+
+	if (!peer->tcp_ao_keys)
+		return 0;
+
+	frr_with_privs (&bgpd_privs) {
+		for (ALL_LIST_ELEMENTS_RO(bm->listen_sockets, node, listener)) {
+			if (listener->su.sa.sa_family !=
+			    connection->su.sa.sa_family)
+				continue;
+
+			if (!listener->bgp) {
+				if (peer->bgp->vrf_id != VRF_DEFAULT)
+					continue;
+			} else if (listener->bgp != peer->bgp)
+				continue;
+
+			for (key = peer->tcp_ao_keys; key; key = key->next) {
+				/* Listener socket */
+				ret = bgp_tcp_ao_set_socket(listener->fd,
+							    &connection->su,
+							    key, add, true);
+				if (ret < 0 && add)
+					break;
+			}
+			break;
+		}
+	}
+
+	return ret;
+}
+
+int bgp_tcp_ao_set(struct peer_connection *connection)
+{
+	return bgp_tcp_ao_set_keys(connection, true);
+}
+
+int bgp_tcp_ao_unset(struct peer_connection *connection)
+{
+	return bgp_tcp_ao_set_keys(connection, false);
+}
+
+int bgp_tcp_ao_key_unset(struct peer_connection *connection,
+			 struct peer_tcp_ao_key *key)
+{
+	struct listnode *node;
+	int ret = 0;
+	struct bgp_listener *listener;
+	struct peer *peer = connection->peer;
+
+	frr_with_privs (&bgpd_privs) {
+		/* Remove from listener sockets */
+		for (ALL_LIST_ELEMENTS_RO(bm->listen_sockets, node, listener)) {
+			if (listener->su.sa.sa_family !=
+			    connection->su.sa.sa_family)
+				continue;
+
+			if (!listener->bgp) {
+				if (peer->bgp->vrf_id != VRF_DEFAULT)
+					continue;
+			} else if (listener->bgp != peer->bgp)
+				continue;
+
+			zlog_debug("TCP-AO: Removing key from listener socket %d for peer %pSU",
+				   listener->fd, &connection->su);
+
+			/* Listener socket */
+			ret = bgp_tcp_ao_set_socket(listener->fd,
+						    &connection->su, key,
+						    false, true);
+			break;
+		}
+
+		/* Also remove from connection socket if it exists */
+		if (connection->fd >= 0) {
+			/* Connection socket, not listener */
+			bgp_tcp_ao_set_socket(connection->fd,
+					      &connection->su, key,
+					      false, false);
+		}
+	}
+
+	return ret;
+}
+
+int bgp_tcp_ao_key_add(struct peer_connection *connection,
+		       struct peer_tcp_ao_key *key)
+{
+	struct listnode *node;
+	int ret = 0;
+	struct bgp_listener *listener;
+	struct peer *peer = connection->peer;
+
+	frr_with_privs (&bgpd_privs) {
+		/* Add to listener sockets */
+		for (ALL_LIST_ELEMENTS_RO(bm->listen_sockets, node, listener)) {
+			if (listener->su.sa.sa_family !=
+			    connection->su.sa.sa_family)
+				continue;
+
+			if (!listener->bgp) {
+				if (peer->bgp->vrf_id != VRF_DEFAULT)
+					continue;
+			} else if (listener->bgp != peer->bgp)
+				continue;
+
+			/* Listener socket */
+			ret = bgp_tcp_ao_set_socket(listener->fd,
+						    &connection->su, key,
+						    true, true);
+			break;
+		}
+
+		/* Also add to connection socket if it exists */
+		if (connection->fd >= 0) {
+			/* Connection socket, not listener */
+			ret = bgp_tcp_ao_set_socket(connection->fd,
+						    &connection->su, key,
+						    true, false);
+		}
+	}
+
+	return ret;
+}
+
 int bgp_set_socket_ttl(struct peer_connection *connection)
 {
 	int ret = 0;
@@ -534,6 +786,14 @@ static void bgp_accept(struct event *event)
 			incoming->su_local = sockunion_getsockname(incoming->fd);
 			incoming->su_remote = sockunion_dup(&su);
 
+			/* Set TCP-AO keys on dynamic peer incoming connection */
+			if (dynamic_peer->tcp_ao_keys) {
+				zlog_debug("TCP-AO: Setting keys on dynamic peer incoming connection from %s",
+					  dynamic_peer->host);
+				bgp_tcp_ao_set_connect(incoming->fd, incoming->su_remote,
+						       dynamic_peer->tcp_ao_keys);
+			}
+
 			if (bgp_set_socket_ttl(incoming) < 0) {
 				peer_set_last_reset(dynamic_peer, PEER_DOWN_SOCKET_ERROR);
 				flog_err(EC_BGP_TTL_SECURITY_FAIL,
@@ -701,6 +961,13 @@ static void bgp_accept(struct event *event)
 	incoming->su_local = sockunion_getsockname(incoming->fd);
 	incoming->su_remote = sockunion_dup(&su);
 	atomic_store_explicit(&incoming->last_sendq_ok, monotime(NULL), memory_order_relaxed);
+
+	/* Set TCP-AO keys on incoming connection socket */
+	if (doppelganger->tcp_ao_keys) {
+		zlog_debug("TCP-AO: Setting keys on incoming connection from %s", doppelganger->host);
+		bgp_tcp_ao_set_connect(incoming->fd, incoming->su_remote,
+				       doppelganger->tcp_ao_keys);
+	}
 
 	if (bgp_set_socket_ttl(incoming) < 0)
 		if (bgp_debug_neighbor_events(doppelganger))
@@ -924,6 +1191,13 @@ enum connect_result bgp_connect(struct peer_connection *connection)
 
 		bgp_md5_set_connect(connection->fd, &connection->su, prefixlen,
 				    peer->password);
+	}
+
+	/* Set TCP-AO keys on outgoing connection socket */
+	if (peer->tcp_ao_keys) {
+		zlog_debug("TCP-AO: Setting keys on outgoing connection to %s", peer->host);
+		bgp_tcp_ao_set_connect(connection->fd, &connection->su,
+				       peer->tcp_ao_keys);
 	}
 
 	/* Update source bind. */
