@@ -1414,6 +1414,9 @@ static void peer_free(struct peer *peer)
 	if (peer->bfd_config)
 		bgp_peer_remove_bfd_config(peer);
 
+	/* Free TCP-AO keys */
+	peer_tcp_ao_key_free_all(peer);
+
 	FOREACH_AFI_SAFI (afi, safi)
 		bgp_addpath_set_peer_type(peer, afi, safi, BGP_ADDPATH_NONE, 0);
 
@@ -7360,6 +7363,14 @@ int peer_password_set(struct peer *peer, const char *password)
 	if ((len < PEER_PASSWORD_MINLEN) || (len > PEER_PASSWORD_MAXLEN))
 		return BGP_ERR_INVALID_VALUE;
 
+	/* TCP-AO and MD5 are mutually exclusive */
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_TCP_AO)) {
+		flog_warn(EC_BGP_TCP_AO_ERROR,
+			  "%s: Cannot configure MD5 password: TCP-AO keys already set",
+			  peer->host);
+		return BGP_ERR_INVALID_VALUE;
+	}
+
 	/* Set flag and configuration on peer. */
 	peer_flag_set(peer, PEER_FLAG_PASSWORD);
 	if (peer->password && strcmp(peer->password, password) == 0)
@@ -7493,6 +7504,185 @@ int peer_password_unset(struct peer *peer)
 	return 0;
 }
 
+/*
+ * TCP-AO key management functions
+ */
+
+/* Find a TCP-AO key by send_id/recv_id */
+struct peer_tcp_ao_key *peer_tcp_ao_key_find(struct peer *peer, uint8_t send_id,
+					     uint8_t recv_id)
+{
+	struct peer_tcp_ao_key *key;
+
+	for (key = peer->tcp_ao_keys; key; key = key->next) {
+		if (key->send_id == send_id && key->recv_id == recv_id)
+			return key;
+	}
+	return NULL;
+}
+
+/* Free all TCP-AO keys for a peer */
+void peer_tcp_ao_key_free_all(struct peer *peer)
+{
+	struct peer_tcp_ao_key *key, *next;
+
+	for (key = peer->tcp_ao_keys; key; key = next) {
+		next = key->next;
+		XFREE(MTYPE_PEER_PASSWORD, key->secret);
+		XFREE(MTYPE_PEER_TCP_AO_KEY, key);
+	}
+	peer->tcp_ao_keys = NULL;
+}
+
+/* Set/add a TCP-AO key for a peer */
+int peer_tcp_ao_key_set(struct peer *peer, uint8_t send_id, uint8_t recv_id,
+			const char *secret, enum tcp_ao_algorithm alg,
+			bool deprecated, bool preferred)
+{
+	struct peer_tcp_ao_key *key;
+	size_t secret_len;
+	int ret = BGP_SUCCESS;
+	bool is_new_key = false;
+
+	zlog_debug("TCP-AO: peer_tcp_ao_key_set called for peer %s, send_id=%u recv_id=%u",
+		  peer->host, send_id, recv_id);
+
+	/* Validate secret length */
+	secret_len = strlen(secret);
+	if (secret_len == 0 || secret_len > TCP_AO_MAXKEYLEN)
+		return BGP_ERR_INVALID_VALUE;
+
+	/* TCP-AO and MD5 are mutually exclusive */
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSWORD)) {
+		flog_warn(EC_BGP_TCP_AO_ERROR,
+			  "%s: Cannot configure TCP-AO: MD5 password already set",
+			  peer->host);
+		return BGP_ERR_INVALID_VALUE;
+	}
+
+	/* Check if key already exists */
+	key = peer_tcp_ao_key_find(peer, send_id, recv_id);
+	if (key) {
+		/* Update existing key */
+		XFREE(MTYPE_PEER_PASSWORD, key->secret);
+		key->secret = XSTRDUP(MTYPE_PEER_PASSWORD, secret);
+		key->secret_len = secret_len;
+		key->algorithm = alg;
+		key->deprecated = deprecated;
+		key->preferred = preferred;
+	} else {
+		/* Create new key */
+		is_new_key = true;
+		key = XCALLOC(MTYPE_PEER_TCP_AO_KEY, sizeof(struct peer_tcp_ao_key));
+		key->send_id = send_id;
+		key->recv_id = recv_id;
+		key->secret = XSTRDUP(MTYPE_PEER_PASSWORD, secret);
+		key->secret_len = secret_len;
+		key->algorithm = alg;
+		key->deprecated = deprecated;
+		key->preferred = preferred;
+
+		/* Add to list */
+		key->next = peer->tcp_ao_keys;
+		peer->tcp_ao_keys = key;
+	}
+
+	/* Set flag */
+	SET_FLAG(peer->flags, PEER_FLAG_TCP_AO);
+
+	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		if (is_new_key) {
+			/*
+			 * Adding a new key - just add it to the sockets without
+			 * resetting the session. This allows key rotation to work
+			 * without dropping the established connection.
+			 */
+			if (!BGP_CONNECTION_SU_UNSPEC(peer->connection))
+				ret = bgp_tcp_ao_key_add(peer->connection, key) >= 0
+					      ? BGP_SUCCESS
+					      : BGP_ERR_INVALID_VALUE;
+		} else {
+			/*
+			 * Updating an existing key requires session reset since
+			 * the kernel doesn't allow in-place modification of keys.
+			 */
+			if (!peer_notify_config_change(peer->connection))
+				bgp_session_reset(peer);
+
+			/* Install keys on socket if connection is established */
+			if (!BGP_CONNECTION_SU_UNSPEC(peer->connection))
+				ret = bgp_tcp_ao_set(peer->connection) >= 0
+					      ? BGP_SUCCESS
+					      : BGP_ERR_INVALID_VALUE;
+		}
+	}
+
+	return ret;
+}
+
+/* Unset/remove a TCP-AO key from a peer */
+int peer_tcp_ao_key_unset(struct peer *peer, uint8_t send_id, uint8_t recv_id)
+{
+	struct peer_tcp_ao_key *key, *prev = NULL;
+
+	/* Find and remove the key */
+	for (key = peer->tcp_ao_keys; key; prev = key, key = key->next) {
+		if (key->send_id == send_id && key->recv_id == recv_id) {
+			if (prev)
+				prev->next = key->next;
+			else
+				peer->tcp_ao_keys = key->next;
+
+			/* Uninstall from sockets */
+			if (!BGP_CONNECTION_SU_UNSPEC(peer->connection))
+				bgp_tcp_ao_key_unset(peer->connection, key);
+
+			XFREE(MTYPE_PEER_PASSWORD, key->secret);
+			XFREE(MTYPE_PEER_TCP_AO_KEY, key);
+
+			/* Clear flag if no more keys */
+			if (!peer->tcp_ao_keys) {
+				UNSET_FLAG(peer->flags, PEER_FLAG_TCP_AO);
+
+				/*
+				 * Only reset the session if this was the last
+				 * key. If other keys remain, the session can
+				 * continue using them (key rotation scenario).
+				 */
+				if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+					if (!peer_notify_config_change(peer->connection))
+						bgp_session_reset(peer);
+				}
+			}
+
+			return BGP_SUCCESS;
+		}
+	}
+
+	return BGP_ERR_INVALID_VALUE;
+}
+
+/* Remove all TCP-AO keys from a peer */
+int peer_tcp_ao_key_unset_all(struct peer *peer)
+{
+	if (!peer->tcp_ao_keys)
+		return BGP_ERR_INVALID_VALUE;
+
+	/* Uninstall all keys from sockets */
+	if (!BGP_CONNECTION_SU_UNSPEC(peer->connection))
+		bgp_tcp_ao_unset(peer->connection);
+
+	/* Free all keys */
+	peer_tcp_ao_key_free_all(peer);
+	UNSET_FLAG(peer->flags, PEER_FLAG_TCP_AO);
+
+	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		if (!peer_notify_config_change(peer->connection))
+			bgp_session_reset(peer);
+	}
+
+	return BGP_SUCCESS;
+}
 
 /* Set distribute list to the peer. */
 int peer_distribute_set(struct peer *peer, afi_t afi, safi_t safi, int direct,
