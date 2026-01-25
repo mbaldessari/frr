@@ -5996,6 +5996,13 @@ DEFUN (neighbor_password,
 	if (!peer)
 		return CMD_WARNING_CONFIG_FAILED;
 
+	/* TCP-AO and MD5 are mutually exclusive */
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_TCP_AO)) {
+		vty_out(vty,
+			"%% Cannot set password: TCP-AO keys already configured\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
 	ret = peer_password_set(peer, argv[idx_line]->arg);
 	return bgp_vty_return(vty, ret);
 }
@@ -6018,6 +6025,126 @@ DEFUN (no_neighbor_password,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	ret = peer_password_unset(peer);
+	return bgp_vty_return(vty, ret);
+}
+
+/*
+ * TCP-AO (RFC 5925) CLI commands
+ */
+DEFPY(neighbor_tcp_ao_key,
+      neighbor_tcp_ao_key_cmd,
+      "neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor tcp-ao-key WORD$secret [algorithm <hmac-md5|hmac-sha1|hmac-sha224|hmac-sha256|hmac-sha384|hmac-sha512|cmac-aes128>$alg_str] [key-id (0-255)$key_id] [<deprecated|preferred>$key_flag]",
+      NEIGHBOR_STR
+      NEIGHBOR_ADDR_STR2
+      "TCP Authentication Option (RFC 5925)\n"
+      "Shared secret key\n"
+      "Cryptographic algorithm\n"
+      "HMAC-MD5 (128-bit)\n"
+      "HMAC-SHA1 (160-bit)\n"
+      "HMAC-SHA224 (224-bit)\n"
+      "HMAC-SHA256 (256-bit, recommended)\n"
+      "HMAC-SHA384 (384-bit)\n"
+      "HMAC-SHA512 (512-bit)\n"
+      "CMAC-AES128 (128-bit)\n"
+      "Key ID for send and receive\n"
+      "Key ID (0-255)\n"
+      "Key is deprecated (being phased out)\n"
+      "Key is preferred for new connections\n")
+{
+	struct peer *peer;
+	int ret;
+	enum tcp_ao_algorithm alg = TCP_AO_ALG_HMAC_SHA256; /* default */
+	uint8_t sid = key_id ? (uint8_t)key_id : 0;
+	uint8_t rid = key_id ? (uint8_t)key_id : 0;
+	bool deprecated = false;
+	bool preferred = false;
+
+	peer = peer_and_group_lookup_vty(vty, neighbor);
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	/* TCP-AO is not supported on peer-groups */
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		vty_out(vty,
+			"%% TCP-AO is not supported on peer-groups\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	/* Parse algorithm if provided */
+	if (alg_str) {
+		alg = tcp_ao_alg_from_str(alg_str);
+		if (alg == TCP_AO_ALG_NONE) {
+			vty_out(vty, "%% Invalid TCP-AO algorithm: %s\n",
+				alg_str);
+			return CMD_WARNING_CONFIG_FAILED;
+		}
+	}
+
+	/* Parse key flags */
+	if (key_flag) {
+		if (strmatch(key_flag, "deprecated"))
+			deprecated = true;
+		else if (strmatch(key_flag, "preferred"))
+			preferred = true;
+	}
+
+	/* TCP-AO and MD5 are mutually exclusive */
+	if (peer->password) {
+		vty_out(vty,
+			"%% Cannot set TCP-AO: TCP-MD5 password already configured\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	ret = peer_tcp_ao_key_set(peer, sid, rid, secret, alg, deprecated,
+				  preferred);
+	return bgp_vty_return(vty, ret);
+}
+
+DEFPY(no_neighbor_tcp_ao_key,
+      no_neighbor_tcp_ao_key_cmd,
+      "no neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor tcp-ao-key [WORD] [algorithm <hmac-md5|hmac-sha1|hmac-sha224|hmac-sha256|hmac-sha384|hmac-sha512|cmac-aes128>] [key-id (0-255)$key_id] [<deprecated|preferred>]",
+      NO_STR
+      NEIGHBOR_STR
+      NEIGHBOR_ADDR_STR2
+      "TCP Authentication Option (RFC 5925)\n"
+      "Shared secret key\n"
+      "Cryptographic algorithm\n"
+      "HMAC-MD5 (128-bit)\n"
+      "HMAC-SHA1 (160-bit)\n"
+      "HMAC-SHA224 (224-bit)\n"
+      "HMAC-SHA256 (256-bit, recommended)\n"
+      "HMAC-SHA384 (384-bit)\n"
+      "HMAC-SHA512 (512-bit)\n"
+      "CMAC-AES128 (128-bit)\n"
+      "Key ID for send and receive\n"
+      "Key ID (0-255)\n"
+      "Key is deprecated (being phased out)\n"
+      "Key is preferred for new connections\n")
+{
+	struct peer *peer;
+	int ret;
+
+	peer = peer_and_group_lookup_vty(vty, neighbor);
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	/* TCP-AO is not supported on peer-groups */
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		vty_out(vty,
+			"%% TCP-AO is not supported on peer-groups\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	if (key_id_str) {
+		/* Remove specific key by key-id */
+		uint8_t sid = (uint8_t)key_id;
+		uint8_t rid = (uint8_t)key_id;
+
+		ret = peer_tcp_ao_key_unset(peer, sid, rid);
+	} else {
+		/* No key-id specified: remove all TCP-AO keys */
+		ret = peer_tcp_ao_key_unset_all(peer);
+	}
 	return bgp_vty_return(vty, ret);
 }
 
@@ -17464,6 +17591,40 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 			json_object_int_add(json_neigh, "authenticationEnabled",
 					    1);
 
+		if (CHECK_FLAG(p->flags, PEER_FLAG_TCP_AO)) {
+			json_object *json_tcp_ao, *json_keys;
+			struct peer_tcp_ao_key *key;
+			int key_count = 0;
+
+			json_tcp_ao = json_object_new_object();
+			json_object_boolean_true_add(json_tcp_ao, "enabled");
+
+			json_keys = json_object_new_array();
+			for (key = p->tcp_ao_keys; key; key = key->next) {
+				json_object *json_key = json_object_new_object();
+				const char *alg_name =
+					tcp_ao_alg_to_str(key->algorithm);
+
+				json_object_int_add(json_key, "keyId",
+						    key->send_id);
+				json_object_string_add(json_key, "algorithm",
+						       alg_name ? alg_name
+								: "unknown");
+				if (key->preferred)
+					json_object_boolean_true_add(json_key,
+								     "preferred");
+				if (key->deprecated)
+					json_object_boolean_true_add(json_key,
+								     "deprecated");
+				json_object_array_add(json_keys, json_key);
+				key_count++;
+			}
+
+			json_object_int_add(json_tcp_ao, "keyCount", key_count);
+			json_object_object_add(json_tcp_ao, "keys", json_keys);
+			json_object_object_add(json_neigh, "tcpAo", json_tcp_ao);
+		}
+
 		if (p->connection->t_read)
 			json_object_string_add(json_neigh, "readThread", "on");
 		else
@@ -17508,6 +17669,35 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 		if (p->password)
 			vty_out(vty, "Peer Authentication Enabled\n");
+
+		if (CHECK_FLAG(p->flags, PEER_FLAG_TCP_AO)) {
+			struct peer_tcp_ao_key *key;
+			int key_count = 0;
+
+			for (key = p->tcp_ao_keys; key; key = key->next)
+				key_count++;
+
+			vty_out(vty,
+				"TCP-AO Authentication Enabled (%d key%s configured)\n",
+				key_count, key_count == 1 ? "" : "s");
+
+			for (key = p->tcp_ao_keys; key; key = key->next) {
+				const char *alg_name =
+					tcp_ao_alg_to_str(key->algorithm);
+				const char *status = "";
+
+				if (key->preferred)
+					status = " (preferred)";
+				else if (key->deprecated)
+					status = " (deprecated)";
+
+				vty_out(vty,
+					"  Key: key-id %u, algorithm %s%s\n",
+					key->send_id,
+					alg_name ? alg_name : "unknown",
+					status);
+			}
+		}
 
 		vty_out(vty, "Read thread: %s  Write thread: %s  FD used: %d\n",
 			p->connection->t_read ? "on" : "off",
@@ -20121,6 +20311,28 @@ static void bgp_config_write_peer_global(struct vty *vty, struct bgp *bgp,
 		vty_out(vty, " neighbor %s password %s\n", addr,
 			peer->password);
 
+	/* TCP-AO keys */
+	if (peergroup_flag_check(peer, PEER_FLAG_TCP_AO)) {
+		struct peer_tcp_ao_key *key;
+
+		for (key = peer->tcp_ao_keys; key; key = key->next) {
+			const char *alg_name =
+				tcp_ao_alg_to_str(key->algorithm);
+
+			vty_out(vty, " neighbor %s tcp-ao-key %s", addr,
+				key->secret);
+			if (alg_name)
+				vty_out(vty, " algorithm %s", alg_name);
+			if (key->send_id != 0)
+				vty_out(vty, " key-id %u", key->send_id);
+			if (key->deprecated)
+				vty_out(vty, " deprecated");
+			else if (key->preferred)
+				vty_out(vty, " preferred");
+			vty_out(vty, "\n");
+		}
+	}
+
 	/* neighbor solo */
 	if (peergroup_flag_check(peer, PEER_FLAG_LONESOUL))
 		vty_out(vty, " neighbor %s solo\n", addr);
@@ -22279,6 +22491,10 @@ void bgp_vty_init(void)
 	/* "neighbor password" commands. */
 	install_element(BGP_NODE, &neighbor_password_cmd);
 	install_element(BGP_NODE, &no_neighbor_password_cmd);
+
+	/* "neighbor tcp-ao-key" commands (RFC 5925). */
+	install_element(BGP_NODE, &neighbor_tcp_ao_key_cmd);
+	install_element(BGP_NODE, &no_neighbor_tcp_ao_key_cmd);
 
 	/* "neighbor activate" commands. */
 	install_element(BGP_NODE, &neighbor_activate_hidden_cmd);
