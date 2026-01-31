@@ -57,6 +57,77 @@ submodule frr-bgp-neighbor {
         "Actual password.";
     }
 
+    list tcp-ao-key {
+      key "key-id";
+      description
+        "TCP Authentication Option (RFC 5925) keys.";
+
+      leaf key-id {
+        type uint8;
+        description
+          "Key ID for send and receive (0-255).";
+      }
+
+      leaf secret {
+        type string {
+          length "1..80";
+        }
+        mandatory true;
+        description
+          "Shared secret for this key.";
+      }
+
+      leaf algorithm {
+        type enumeration {
+          enum "hmac-md5" {
+            value 1;
+            description "HMAC-MD5 (128-bit)";
+          }
+          enum "hmac-sha1" {
+            value 2;
+            description "HMAC-SHA1 (160-bit)";
+          }
+          enum "hmac-sha224" {
+            value 3;
+            description "HMAC-SHA224 (224-bit)";
+          }
+          enum "hmac-sha256" {
+            value 4;
+            description "HMAC-SHA256 (256-bit, recommended)";
+          }
+          enum "hmac-sha384" {
+            value 5;
+            description "HMAC-SHA384 (384-bit)";
+          }
+          enum "hmac-sha512" {
+            value 6;
+            description "HMAC-SHA512 (512-bit)";
+          }
+          enum "cmac-aes128" {
+            value 7;
+            description "CMAC-AES128 (128-bit)";
+          }
+        }
+        default "hmac-sha256";
+        description
+          "Cryptographic algorithm for this key.";
+      }
+
+      leaf deprecated {
+        type boolean;
+        default false;
+        description
+          "Key is deprecated (being phased out).";
+      }
+
+      leaf preferred {
+        type boolean;
+        default false;
+        description
+          "Key is preferred for new connections.";
+      }
+    }
+
     leaf ttl-security {
       type uint8;
       description
