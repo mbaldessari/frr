@@ -1841,6 +1841,249 @@ Configuring Peers
    modifying the `net.core.optmem_max` sysctl to a larger value to
    avoid out of memory errors from the linux kernel.
 
+.. _bgp-tcp-ao:
+
+TCP-AO Authentication
+"""""""""""""""""""""
+
+TCP-AO (TCP Authentication Option) is defined in :rfc:`5925` and provides
+cryptographic authentication for TCP sessions, replacing the older TCP MD5
+signature option (:rfc:`2385`). TCP-AO offers several advantages over MD5:
+
+- Support for multiple cryptographic algorithms (HMAC-SHA256, HMAC-SHA1,
+  CMAC-AES-128, etc.)
+- Key rollover capability with multiple keys per peer
+- Stronger cryptographic protection with configurable MAC algorithms
+- Protection against replayed segments using a monotonically increasing
+  sequence number extension
+
+.. note::
+
+   TCP-AO and TCP MD5 are mutually exclusive. A BGP peer cannot be configured
+   with both authentication methods simultaneously.
+
+.. note::
+
+   TCP-AO is supported on **Linux only**. It requires Linux kernel 6.7 or later
+   with TCP-AO support enabled. On other platforms (e.g. FreeBSD), TCP-AO is
+   not available; build FRR with ``--disable-tcp-ao`` if needed.
+
+.. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> tcp-ao-key WORD [algorithm <hmac-md5|hmac-sha1|hmac-sha224|hmac-sha256|hmac-sha384|hmac-sha512|cmac-aes128>] [key-id (0-255)] [<deprecated|preferred>]
+
+   Configure a TCP-AO key for the specified neighbor. Multiple keys can be
+   configured per peer to support key rollover.
+
+   ``WORD``
+      The shared secret key. Maximum length is 80 characters.
+
+   ``algorithm``
+      The cryptographic algorithm to use. Available options:
+
+      - ``hmac-md5``: HMAC-MD5 (128-bit)
+      - ``hmac-sha1``: HMAC-SHA1 (160-bit)
+      - ``hmac-sha224``: HMAC-SHA224 (224-bit)
+      - ``hmac-sha256``: HMAC-SHA256 (256-bit) - default and recommended
+      - ``hmac-sha384``: HMAC-SHA384 (384-bit)
+      - ``hmac-sha512``: HMAC-SHA512 (512-bit)
+      - ``cmac-aes128``: CMAC-AES128 (128-bit)
+
+   ``key-id``
+      The key ID (0-255) used for both sending and receiving. Default is 0.
+
+   ``deprecated``
+      Mark the key as deprecated (being phased out during key rollover).
+
+   ``preferred``
+      Mark the key as preferred for new connections.
+
+   Example configuration with HMAC-SHA256 (recommended):
+
+   .. code-block:: frr
+
+      router bgp 65001
+       neighbor 10.0.0.1 remote-as 65002
+       neighbor 10.0.0.1 tcp-ao-key mysecretkey algorithm hmac-sha256
+
+   Example with key IDs for key rollover:
+
+   .. code-block:: frr
+
+      router bgp 65001
+       neighbor 10.0.0.1 remote-as 65002
+       neighbor 10.0.0.1 tcp-ao-key oldkey key-id 1 deprecated
+       neighbor 10.0.0.1 tcp-ao-key newkey key-id 2 preferred
+
+.. clicmd:: no neighbor <A.B.C.D|X:X::X:X|WORD> tcp-ao-key [WORD] [algorithm <hmac-md5|hmac-sha1|hmac-sha224|hmac-sha256|hmac-sha384|hmac-sha512|cmac-aes128>] [key-id (0-255)]
+
+   Remove a TCP-AO key from the specified neighbor. The key is identified by
+   its key-id value.
+
+TCP-AO Key Rollover
+^^^^^^^^^^^^^^^^^^^
+
+TCP-AO supports hitless key rollover, allowing you to change authentication
+keys without disrupting the BGP session.
+
+Recommended key rollover procedure
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Follow these steps on **both** peers (coordinate with the peer administrator
+if the other end is not under your control). Use the same key-id, secret, and
+algorithm on both sides for each key.
+
+**Step 1: Add the new key on both peers**
+
+Add the new key with the ``preferred`` flag so that new connections use it.
+Keep the existing key (it remains in use for the current session).
+
+On Router A (e.g. 10.0.0.1) and Router B (e.g. 10.0.0.2):
+
+.. code-block:: frr
+
+   ! Router A
+   neighbor 10.0.0.2 tcp-ao-key new-secret key-id 2 algorithm hmac-sha256 preferred
+
+   ! Router B
+   neighbor 10.0.0.1 tcp-ao-key new-secret key-id 2 algorithm hmac-sha256 preferred
+
+**Step 2: Verify the session stays up**
+
+Check that the BGP session did not drop. Existing sessions continue using
+the old key until the next connection (e.g. after a restart or clear).
+
+.. code-block:: console
+
+   show bgp summary
+   show bgp neighbors 10.0.0.x
+
+**Step 3: Mark the old key as deprecated on both peers**
+
+This indicates the old key is being phased out. The session can still use it
+until the key is removed.
+
+.. code-block:: frr
+
+   ! On both routers (adjust neighbor address and key-id to match your old key)
+   neighbor 10.0.0.2 tcp-ao-key old-secret key-id 1 algorithm hmac-sha256 deprecated
+   neighbor 10.0.0.1 tcp-ao-key old-secret key-id 1 algorithm hmac-sha256 deprecated
+
+**Step 4: Remove the old key from both peers**
+
+After both sides have the new key and the old key is deprecated, remove the
+old key. If the session is still established with the old key, it will
+continue until the next reconnect; new connections use the new key.
+
+.. code-block:: frr
+
+   ! On both routers
+   no neighbor 10.0.0.2 tcp-ao-key key-id 1
+   no neighbor 10.0.0.1 tcp-ao-key key-id 1
+
+**Step 5: Save configuration**
+
+.. code-block:: console
+
+   write memory
+
+Both peers must have matching key configurations (same secret, algorithm, and
+key IDs) for the session to establish successfully. If the session drops
+during rollover, ensure both ends have at least one common key (same key-id,
+secret, and algorithm) and bring the session back up (e.g. ``clear bgp peer``
+or wait for automatic reconnect).
+
+Viewing TCP-AO Status
+^^^^^^^^^^^^^^^^^^^^^
+
+The TCP-AO authentication status can be viewed using the ``show bgp neighbors``
+command. When TCP-AO is configured, the output will include:
+
+.. code-block:: console
+
+   TCP-AO Authentication Enabled (2 keys configured)
+     Key: key-id 1, algorithm hmac-sha256 (deprecated)
+     Key: key-id 2, algorithm hmac-sha256 (preferred)
+
+The JSON output (``show bgp neighbors json``) includes a ``tcpAo`` object with
+detailed key information:
+
+.. code-block:: json
+
+   {
+     "tcpAo": {
+       "enabled": true,
+       "keyCount": 2,
+       "keys": [
+         {
+           "keyId": 1,
+           "algorithm": "hmac-sha256",
+           "deprecated": true
+         },
+         {
+           "keyId": 2,
+           "algorithm": "hmac-sha256",
+           "preferred": true
+         }
+       ]
+     }
+   }
+
+Full configuration examples
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+**Example 1: Basic TCP-AO between two routers (single key)**
+
+Two routers (R1 and R2) with a single TCP-AO key. No key-id is required for
+a single key (default key-id 0).
+
+R1 (AS 65001, address 192.168.1.1):
+
+.. code-block:: frr
+
+   hostname r1
+   !
+   router bgp 65001
+    bgp router-id 192.168.1.1
+    neighbor 192.168.1.2 remote-as 65002
+    neighbor 192.168.1.2 tcp-ao-key shared-secret-xyz algorithm hmac-sha256
+   !
+
+R2 (AS 65002, address 192.168.1.2):
+
+.. code-block:: frr
+
+   hostname r2
+   !
+   router bgp 65002
+    bgp router-id 192.168.1.2
+    neighbor 192.168.1.1 remote-as 65001
+    neighbor 192.168.1.1 tcp-ao-key shared-secret-xyz algorithm hmac-sha256
+   !
+
+**Example 2: Two routers with two keys (for rollover)**
+
+Both routers have key-id 1 (current) and key-id 2 (new, preferred). After
+both sides are updated, key-id 1 can be removed during maintenance.
+
+R1:
+
+.. code-block:: frr
+
+   router bgp 65001
+    neighbor 192.168.1.2 remote-as 65002
+    neighbor 192.168.1.2 tcp-ao-key oldkey key-id 1 algorithm hmac-sha256 deprecated
+    neighbor 192.168.1.2 tcp-ao-key newkey key-id 2 algorithm hmac-sha256 preferred
+   !
+
+R2:
+
+.. code-block:: frr
+
+   router bgp 65002
+    neighbor 192.168.1.1 remote-as 65001
+    neighbor 192.168.1.1 tcp-ao-key oldkey key-id 1 algorithm hmac-sha256 deprecated
+    neighbor 192.168.1.1 tcp-ao-key newkey key-id 2 algorithm hmac-sha256 preferred
+   !
+
 .. clicmd:: neighbor PEER send-nexthop-characteristics
 
    Send the BGP Next Hop Dependent Characteristics Attribute (NHC) to the peer.
