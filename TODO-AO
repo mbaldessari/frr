@@ -1,0 +1,134 @@
+Potential Todos
+
+- Run under valgrind
+- Should I switch to the cisco syntax for adding keys?
+  - Add key validity as well while we're at it?
+  - Maybe storing the secrets in a better way?
+  - Seems there are some old PRs around encrypting secrets, but they seem far from mergeable?
+- Should I add auth failures counters?
+- Seems to me that Testcase : test_bgp_session_established this test runs for 3-4 hours and never ends?
+  I need to check if this is my fault somehow (I suspect not, but..) (Initial tests seem to reproduce slowness on clean master)
+
+Test plan
+
+- Test algorithm mismatch -> Session stays idle (auth failure counters?)
+- Test key mismatch -> Session stays in idle
+
+DONE
+
+- Write down key rollover procedure in the docs -> expanded in doc/user/bgp.rst with step-by-step and commands
+- Add a couple of full examples (where should I put them?) -> added in doc/user/bgp.rst (Basic + two-key rollover examples)
+- Test key rollover procedure (ideally verify we did not lose connectivity) -> Make sure that topotests cover this case
+- Verify that the ip bgp neighbor ... password (MD5) and ip bgp neighbor ... authenticate tcp-ao commands are mutually exclusive
+- Tested it against BIRD from master f1a7229de507d646d46758dcacdcba13585196ea as follows:
+
+  -  BIRD conf
+
+    router id 192.168.66.232;
+    protocol kernel {
+        ipv4 {
+            import all;
+            export all;
+        };
+        learn;
+        scan time 20;
+    }
+    protocol static {
+        ipv4;
+    }
+    protocol bgp frr_peer_01 {
+        local 192.168.66.232 as 65003;
+        neighbor 192.168.66.230 as 65001;
+        description "Connection to FRR VM 01";
+        ipv4 {
+            import all;
+            export all;
+        };
+        authentication ao;
+        keys {
+            key {
+                id 1;
+                secret "foobar";
+                algorithm hmac sha256;
+                preferred;
+            };
+        };
+    }
+
+  - FRR conf
+
+    hostname frr-vm-01.ocplab.ocp
+    !
+    frr defaults traditional
+    log file /var/log/frr/frr.log
+    log timestamp precision 3
+    !
+    debug zebra nht
+    debug bgp neighbor-events
+    debug bgp nht
+    debug bgp updates in
+    debug bgp updates out
+    !
+    router bgp 65001
+     bgp router-id 192.168.66.230
+     no bgp ebgp-requires-policy
+     !
+     neighbor 192.168.66.232 remote-as 65003
+     neighbor 192.168.66.232 tcp-ao-key foobar algorithm hmac-sha256 key-id 1
+     neighbor 192.168.66.232 description Peering_with_BIRD_VM01
+     !
+     address-family ipv4 unicast
+      neighbor 192.168.66.232 activate
+      neighbor 192.168.66.232 soft-reconfiguration inbound
+     exit-address-family
+    !
+
+[root@frr-vm-01 ~]# vtysh -c "show bgp summary"
+
+IPv4 Unicast Summary:
+BGP router identifier 192.168.66.230, local AS number 65001 VRF default vrf-id 0
+BGP table version 1
+RIB entries 1, using 152 bytes of memory
+Peers 2, using 47 KiB of memory
+
+Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State/PfxRcd   PfxSnt Desc
+192.168.66.232  4      65003        56        51        1    0    0 00:47:12            1        1 Peering_with_BIRD_VM
+
+[root@frr-vm-01 ~]# vtysh -c "show bgp neighbors 192.168.66.232" |grep AO
+TCP-AO Authentication Enabled (1 key configured)
+
+- Test manually with two keys and switch among them (check traffic with tshark)
+- Simplify the id (no need to have split recv and send id?) (let's just use a single key-id)
+- Should we fail hard in case of failing the required flag?
+- Verify the logging constants -> DONE: EC_BGP_TCP_AO_* verified; improved title/description/suggestion in bgp_errors.c
+- topotest passing
+
+  Topotests added in tests/topotests/bgp_tcp_ao/:
+
+  - test_bgp_tcp_ao_basic: session establishment with matching/mismatched keys, key rotation
+  - test_bgp_tcp_ao_algorithms: all supported algorithms (HMAC-SHA256/512/384/224/SHA1/MD5,
+    CMAC-AES128), algorithm mismatch and live algorithm switch
+  - test_bgp_tcp_ao_config: running config, show output, JSON fields, preferred/deprecated
+    flags, write memory, config replace, MD5 mutual exclusivity
+  - test_bgp_tcp_ao_edge_cases: short/long keys, special characters, rapid key changes,
+    key-id conflicts, removal during active session
+  - test_bgp_tcp_ao_interop: migration to/from no-auth and MD5, interaction with TTL
+    security and BFD
+  - test_bgp_tcp_ao_ipv6: global unicast, chained topology, dual-stack, key mismatch and
+    rotation over IPv6
+  - test_bgp_tcp_ao_multi_key: multiple key-ids, preferred key selection, seamless rotation,
+    add/remove keys on active session
+  - test_bgp_tcp_ao_multi_peer: per-peer keys and algorithms, partial deployment, independent
+    key rotation
+  - test_bgp_tcp_ao_performance: session establishment timing, route injection/withdrawal,
+    recovery time, keepalive and update handling under TCP-AO
+  - test_bgp_tcp_ao_resilience: interface flaps, clear/soft-reset, neighbor shutdown, config
+    reload, graceful restart with TCP-AO
+  - test_bgp_tcp_ao_security: unauthenticated/wrong-key/wrong-id rejection, key not visible
+    in show output, session isolation
+  - test_bgp_tcp_ao_topology: route-reflector and iBGP mesh topologies with per-link keys
+- Run coverity against the codebase and check my changes
+- Prepare a proper test plan
+- Maybe at least test this on freebsd? (freebsd has no ao support)
+  Should probably flag this as linux-only? How would this work on freebsds?
+- Add explicit configure switch for tcp ao
